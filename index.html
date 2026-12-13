@@ -1,0 +1,1503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>COSMIC BLOOM - A Particle Universe Experience</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #03040a;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: "Segoe UI", Calibri, "Helvetica Neue", Helvetica, Arial, sans-serif;
+      user-select: none;
+    }
+    #stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      max-width: 100vw;
+      max-height: 100vh;
+      object-fit: contain;
+    }
+    #hud {
+      position: fixed;
+      right: 14px;
+      bottom: 10px;
+      font-size: 11px;
+      letter-spacing: 0.08em;
+      color: rgba(185, 202, 240, 0.42);
+      pointer-events: none;
+      transition: opacity 0.35s ease;
+    }
+    body.hide-hud #hud { opacity: 0; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="screen" width="1000" height="750"></canvas>
+  </div>
+  <div id="hud">SPACE pause · R restart · C palette · F fullscreen · H hud</div>
+
+  <script>
+    // ------------------------------------------------------------------------
+    // Configuration
+    // ------------------------------------------------------------------------
+    const W = 1000, H = 750;
+    const LW = W >> 1, LH = H >> 1;
+    const FPS = 60;
+    const TAU = Math.PI * 2;
+    const PI = Math.PI;
+    const CX = 500.0, CY = 285.0;
+
+    const T_FORM = 2.5;
+    const T_BLOOM = 8.0;
+    const HOLD = 8.0;
+    const DISSOLVE_T = 1.4;
+    const REFORM_BLOOM_DELAY = 2.6;
+    const OPEN_DUR = 3.0;
+    const SWEEP_DELAY = 0.7;
+    const SWEEP_DUR = 0.8;
+
+    const LO_GAIN = 0.55;
+    const CR_GAIN = 0.60;
+    const DRAG = 1.1;
+    const CG = Math.cos(-0.28), SG = Math.sin(-0.28);
+
+    const N_FULL = 14000, N_LITE = 6000;
+    const K_FORM = 22.0;
+
+    const urlParams = new URLSearchParams(window.location.search);
+    const LITE = urlParams.has("lite");
+    const SPEED = (() => {
+      const s = parseFloat(urlParams.get("speed"));
+      return Number.isFinite(s) && s > 0 ? s : 1.5;
+    })();
+
+    function clamp01(x) {
+      return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x);
+    }
+
+    function ss(x) {
+      x = clamp01(x);
+      return x * x * (3.0 - 2.0 * x);
+    }
+
+    function sss(x) {
+      x = clamp01(x);
+      return x * x * x * (x * (x * 6.0 - 15.0) + 10.0);
+    }
+
+    // Seeded PRNG (Mulberry32 + Box-Muller normal)
+    function makeRng(seed) {
+      let a = seed >>> 0;
+      function random() {
+        a |= 0;
+        a = (a + 0x6D2B79F5) | 0;
+        let t = Math.imul(a ^ (a >>> 15), 1 | a);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      }
+      function uniform(lo, hi) {
+        return lo + (hi - lo) * random();
+      }
+      function integers(lo, hiExclusive, n) {
+        const out = new Int32Array(n);
+        const span = hiExclusive - lo;
+        for (let i = 0; i < n; i++) out[i] = lo + Math.floor(random() * span);
+        return out;
+      }
+      function normal(mean = 0, std = 1, n = 1) {
+        if (n === 1) {
+          let u = 0, v = 0;
+          while (u === 0) u = random();
+          while (v === 0) v = random();
+          return mean + std * Math.sqrt(-2.0 * Math.log(u)) * Math.cos(TAU * v);
+        }
+        const out = new Float32Array(n);
+        for (let i = 0; i < n; i += 2) {
+          let u = 0, v = 0;
+          while (u === 0) u = random();
+          while (v === 0) v = random();
+          const mag = std * Math.sqrt(-2.0 * Math.log(u));
+          const z0 = mean + mag * Math.cos(TAU * v);
+          const z1 = mean + mag * Math.sin(TAU * v);
+          out[i] = z0;
+          if (i + 1 < n) out[i + 1] = z1;
+        }
+        return out;
+      }
+      function choice(arr, n) {
+        const out = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          out[i] = arr[Math.floor(random() * arr.length)];
+        }
+        return out;
+      }
+      return { random, uniform, integers, normal, choice };
+    }
+
+    // ------------------------------------------------------------------------
+    // Palette
+    // ------------------------------------------------------------------------
+    const PALETTE_DEFS = [
+      ["AURORA TEAL",  [[0.88, 1.00, 0.97], [0.12, 0.92, 0.78], [0.04, 0.50, 0.62]]],
+      ["AMETHYST",     [[1.00, 0.92, 1.00], [0.70, 0.42, 1.00], [0.34, 0.20, 0.86]]],
+      ["ROSE QUARTZ",  [[1.00, 0.96, 0.96], [1.00, 0.56, 0.72], [0.82, 0.34, 0.58]]],
+      ["ICE BLUE",     [[0.95, 1.00, 1.00], [0.45, 0.80, 1.00], [0.20, 0.44, 0.95]]],
+      ["GOLDEN AMBER", [[1.00, 0.97, 0.85], [1.00, 0.78, 0.30], [0.95, 0.44, 0.10]]]
+    ];
+
+    function buildLut(stops) {
+      const [inner, mid, outer] = stops;
+      const lut = new Float32Array(256 * 3);
+      for (let i = 0; i < 256; i++) {
+        const s = i / 255.0;
+        let r, g, b;
+        if (s < 0.5) {
+          const t = clamp01(s * 2.0);
+          r = inner[0] + (mid[0] - inner[0]) * t;
+          g = inner[1] + (mid[1] - inner[1]) * t;
+          b = inner[2] + (mid[2] - inner[2]) * t;
+        } else {
+          const t = clamp01(s * 2.0 - 1.0);
+          r = mid[0] + (outer[0] - mid[0]) * t;
+          g = mid[1] + (outer[1] - mid[1]) * t;
+          b = mid[2] + (outer[2] - mid[2]) * t;
+        }
+        lut[i * 3] = r;
+        lut[i * 3 + 1] = g;
+        lut[i * 3 + 2] = b;
+      }
+      return lut;
+    }
+
+    class Palette {
+      constructor() {
+        this.luts = PALETTE_DEFS.map(p => buildLut(p[1]));
+        this.names = PALETTE_DEFS.map(p => p[0]);
+        this.idx = 0;
+        this.prev = null;
+        this.t0 = 0.0;
+      }
+      change(t) {
+        this.prev = this.idx;
+        this.idx = (this.idx + 1) % this.luts.length;
+        this.t0 = t;
+      }
+      get name() {
+        return this.names[this.idx];
+      }
+      fillColors(cr, t, outRgb) {
+        const cur = this.luts[this.idx];
+        const n = cr.length;
+        if (this.prev === null) {
+          for (let i = 0; i < n; i++) {
+            const ci = Math.min(255, Math.max(0, (cr[i] * 255) | 0)) * 3;
+            outRgb[i * 3] = cur[ci];
+            outRgb[i * 3 + 1] = cur[ci + 1];
+            outRgb[i * 3 + 2] = cur[ci + 2];
+          }
+          return;
+        }
+        const prv = this.luts[this.prev];
+        let minBl = 1.0;
+        for (let i = 0; i < n; i++) {
+          const cVal = cr[i];
+          const ci = Math.min(255, Math.max(0, (cVal * 255) | 0)) * 3;
+          const bl = ss((t - this.t0 - cVal * SWEEP_DELAY) / SWEEP_DUR);
+          if (bl < minBl) minBl = bl;
+          outRgb[i * 3] = prv[ci] + (cur[ci] - prv[ci]) * bl;
+          outRgb[i * 3 + 1] = prv[ci + 1] + (cur[ci + 1] - prv[ci + 1]) * bl;
+          outRgb[i * 3 + 2] = prv[ci + 2] + (cur[ci + 2] - prv[ci + 2]) * bl;
+        }
+        if (minBl >= 1.0) this.prev = null;
+      }
+      tint(pos, t) {
+        const single = new Float32Array([clamp01(pos)]);
+        const out = new Float32Array(3);
+        this.fillColors(single, t, out);
+        return [out[0], out[1], out[2]];
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Backdrop - procedural nebula + vignette
+    // ------------------------------------------------------------------------
+    class Backdrop {
+      constructor() {
+        const rng = makeRng(7);
+        const acc = new Float32Array(W * H * 3);
+        for (let i = 0; i < W * H; i++) {
+          acc[i * 3] = 3;
+          acc[i * 3 + 1] = 4;
+          acc[i * 3 + 2] = 10;
+        }
+        const layers = [
+          [4, 3, 1.00, [0.10, 0.07, 0.24]],
+          [9, 7, 0.60, [0.04, 0.10, 0.22]],
+          [20, 15, 0.30, [0.09, 0.05, 0.15]]
+        ];
+        for (const [gw, gh, amp, tint] of layers) {
+          const n = this._smoothNoise(rng, gw, gh);
+          const scale = 255 * amp * 0.55;
+          for (let i = 0; i < W * H; i++) {
+            const v = Math.pow(n[i], 1.6) * scale;
+            acc[i * 3] += v * tint[0];
+            acc[i * 3 + 1] += v * tint[1];
+            acc[i * 3 + 2] += v * tint[2];
+          }
+        }
+
+        const canvas = document.createElement("canvas");
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext("2d");
+        const img = ctx.createImageData(W, H);
+        const data = img.data;
+        this.vig = new Float32Array(W * H);
+
+        for (let y = 0; y < H; y++) {
+          const dy = (y - H * 0.42) / (H * 0.5);
+          const dy2 = dy * dy;
+          for (let x = 0; x < W; x++) {
+            const dx = (x - W * 0.5) / (W * 0.5);
+            const d = Math.sqrt(dx * dx + dy2);
+            const vig = Math.min(1.0, Math.max(0.22, 1.12 - 0.50 * d * d));
+            const idx = y * W + x;
+            this.vig[idx] = vig;
+            const p = idx * 4;
+            const c = idx * 3;
+            data[p] = Math.min(255, Math.max(0, acc[c] * vig));
+            data[p + 1] = Math.min(255, Math.max(0, acc[c + 1] * vig));
+            data[p + 2] = Math.min(255, Math.max(0, acc[c + 2] * vig));
+            data[p + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+        this.canvas = canvas;
+      }
+
+      _smoothNoise(rng, gw, gh) {
+        const cols = gw + 3, rows = gh + 3;
+        const g = new Float32Array(cols * rows);
+        for (let i = 0; i < g.length; i++) g[i] = rng.random();
+
+        const xs = new Float32Array(W);
+        const ix = new Int32Array(W);
+        const fx = new Float32Array(W);
+        for (let x = 0; x < W; x++) {
+          const s = 1.0 + (gw * x) / Math.max(1, W - 1);
+          const i0 = Math.floor(s);
+          xs[x] = s;
+          ix[x] = i0;
+          fx[x] = ss(s - i0);
+        }
+
+        const ys = new Float32Array(H);
+        const iy = new Int32Array(H);
+        const fy = new Float32Array(H);
+        for (let y = 0; y < H; y++) {
+          const s = 1.0 + (gh * y) / Math.max(1, H - 1);
+          const i0 = Math.floor(s);
+          ys[y] = s;
+          iy[y] = i0;
+          fy[y] = ss(s - i0);
+        }
+
+        const out = new Float32Array(W * H);
+        for (let y = 0; y < H; y++) {
+          const y0 = iy[y], y1 = y0 + 1, ty = fy[y];
+          for (let x = 0; x < W; x++) {
+            const x0 = ix[x], x1 = x0 + 1, tx = fx[x];
+            const v00 = g[x0 * rows + y0];
+            const v10 = g[x1 * rows + y0];
+            const v01 = g[x0 * rows + y1];
+            const v11 = g[x1 * rows + y1];
+            const top = v00 * (1 - tx) + v10 * tx;
+            const bot = v01 * (1 - tx) + v11 * tx;
+            out[y * W + x] = top * (1 - ty) + bot * ty;
+          }
+        }
+        return out;
+      }
+
+      draw(ctx) {
+        ctx.drawImage(this.canvas, 0, 0);
+      }
+
+      finish(ctx) {
+        const img = ctx.getImageData(0, 0, W, H);
+        const d = img.data;
+        const vig = this.vig;
+        for (let i = 0, p = 0; i < W * H; i++, p += 4) {
+          const v = vig[i];
+          d[p] *= v;
+          d[p + 1] *= v;
+          d[p + 2] *= v;
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // StarField & DustField
+    // ------------------------------------------------------------------------
+    class StarField {
+      constructor(n = 260, seed = 3) {
+        const r = makeRng(seed);
+        this.n = n;
+        this.x = new Float32Array(n);
+        this.y = new Float32Array(n);
+        this.z = new Float32Array(n);
+        this.ph = new Float32Array(n);
+        this.tw = new Float32Array(n);
+        for (let i = 0; i < n; i++) {
+          this.x[i] = r.uniform(0, W);
+          this.y[i] = r.uniform(0, H);
+          this.z[i] = r.uniform(0.15, 1.0);
+          this.ph[i] = r.uniform(0, TAU);
+          this.tw[i] = r.uniform(0.6, 2.4);
+        }
+      }
+
+      update(dt) {
+        for (let i = 0; i < this.n; i++) {
+          this.x[i] = (this.x[i] + this.z[i] * 5.0 * dt) % W;
+        }
+      }
+
+      draw(buf32, t, gain = 1.0) {
+        for (let i = 0; i < this.n; i++) {
+          const z = this.z[i];
+          const b = (0.20 + 0.80 * Math.pow(z, 1.5)) * (0.55 + 0.45 * Math.sin(t * this.tw[i] + this.ph[i]));
+          const s = b * 0.75 * gain;
+          const cr = Math.min(255, Math.max(0, (190 * s) | 0));
+          const cg = Math.min(255, Math.max(0, (208 * s) | 0));
+          const cb = Math.min(255, Math.max(0, (255 * s) | 0));
+          const px = ((Math.floor(this.x[i]) % W) + W) % W;
+          const py = ((Math.floor(this.y[i]) % H) + H) % H;
+          addPixel32(buf32, px, py, cr, cg, cb);
+        }
+      }
+    }
+
+    class DustField {
+      constructor(n = 34, seed = 5) {
+        const r = makeRng(seed);
+        this.n = n;
+        this.x = new Float32Array(n);
+        this.y = new Float32Array(n);
+        this.vy = new Float32Array(n);
+        this.sx = new Float32Array(n);
+        this.ph = new Float32Array(n);
+        this.k = r.integers(0, 5, n);
+        for (let i = 0; i < n; i++) {
+          this.x[i] = r.uniform(0, W);
+          this.y[i] = r.uniform(0, H);
+          this.vy[i] = -r.uniform(4, 14);
+          this.sx[i] = r.uniform(0.2, 0.7);
+          this.ph[i] = r.uniform(0, TAU);
+        }
+
+        this.sprites = [7, 11, 16, 22, 30].map(rad => {
+          const size = rad * 2;
+          const c = document.createElement("canvas");
+          c.width = size;
+          c.height = size;
+          const ctx = c.getContext("2d");
+          const img = ctx.createImageData(size, size);
+          const dArr = img.data;
+          for (let ix = 0; ix < size; ix++) {
+            const ax = -1 + (2 * ix) / Math.max(1, size - 1);
+            for (let iy = 0; iy < size; iy++) {
+              const ay = -1 + (2 * iy) / Math.max(1, size - 1);
+              const d = Math.sqrt(ax * ax + ay * ay);
+              const disc = Math.pow(clamp01(1 - d), 0.6);
+              const rim = d < 1.0 ? Math.exp(-Math.pow((d - 0.82) / 0.14, 2)) : 0.0;
+              const a = (0.60 * disc + 0.30 * rim) * 0.055;
+              const p = (iy * size + ix) * 4;
+              dArr[p] = Math.min(255, Math.max(0, (a * 150) | 0));
+              dArr[p + 1] = Math.min(255, Math.max(0, (a * 185) | 0));
+              dArr[p + 2] = Math.min(255, Math.max(0, (a * 255) | 0));
+              dArr[p + 3] = 255;
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+          return c;
+        });
+      }
+
+      update(dt, t) {
+        for (let i = 0; i < this.n; i++) {
+          this.y[i] += this.vy[i] * dt;
+          this.x[i] += Math.sin(t * this.sx[i] + this.ph[i]) * 6.0 * dt;
+          if (this.y[i] < -40) this.y[i] = H + 40;
+        }
+      }
+
+      draw(ctx) {
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        for (let i = 0; i < this.n; i++) {
+          const s = this.sprites[this.k[i]];
+          ctx.drawImage(s, (this.x[i] - s.width * 0.5) | 0, (this.y[i] - s.height * 0.5) | 0);
+        }
+        ctx.restore();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // ShockWave
+    // ------------------------------------------------------------------------
+    class ShockWave {
+      constructor(t0, speed, rmax, color, squash = 1.0, width = 3, strength = 1.0, cx = CX, cy = CY, r0 = 8.0) {
+        this.t0 = t0;
+        this.speed = speed;
+        this.rmax = rmax;
+        this.color = color;
+        this.squash = squash;
+        this.width = width;
+        this.strength = strength;
+        this.cx = cx;
+        this.cy = cy;
+        this.r0 = r0;
+      }
+
+      radius(t) {
+        return this.r0 + (t - this.t0) * this.speed;
+      }
+
+      alive(t) {
+        return this.radius(t) < this.rmax;
+      }
+
+      draw(ctx, t) {
+        const r = this.radius(t);
+        if (r < 4) return;
+        const k = Math.max(0.0, 1.0 - (r - this.r0) / (this.rmax - this.r0));
+        const a = Math.pow(k, 1.4) * this.strength;
+        const ry = Math.max(2, r * this.squash);
+        const passes = [
+          [this.width * 6, 0.10],
+          [this.width * 3, 0.28],
+          [this.width, 1.00]
+        ];
+        for (const [wd, mul] of passes) {
+          const cr = Math.min(255, Math.max(0, Math.round(this.color[0] * 255 * a * mul)));
+          const cg = Math.min(255, Math.max(0, Math.round(this.color[1] * 255 * a * mul)));
+          const cb = Math.min(255, Math.max(0, Math.round(this.color[2] * 255 * a * mul)));
+          ctx.strokeStyle = `rgb(${cr},${cg},${cb})`;
+          ctx.lineWidth = Math.max(1, wd);
+          ctx.beginPath();
+          ctx.ellipse(this.cx, this.cy, r, ry, 0, 0, TAU);
+          ctx.stroke();
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Blueprint
+    // ------------------------------------------------------------------------
+    function shapeUv(rng, m, veinU0, pOut = 0.50, pMid = 0.20) {
+      const u = new Float32Array(m);
+      const v = new Float32Array(m);
+      const k = new Int32Array(m);
+      const nOut = rng.normal(0, 0.035, m);
+      const nMid = rng.normal(0, 0.030, m);
+
+      for (let i = 0; i < m; i++) {
+        const kind = rng.random();
+        const ui = rng.random();
+        const sign = rng.random() < 0.5 ? -1.0 : 1.0;
+        if (kind < pOut) {
+          u[i] = ui;
+          v[i] = sign * (1.0 + nOut[i]);
+          k[i] = 0;
+        } else if (kind < pOut + pMid) {
+          u[i] = ui;
+          v[i] = nMid[i];
+          k[i] = 1;
+        } else {
+          const u0 = veinU0[Math.floor(rng.random() * veinU0.length)];
+          const tv = rng.random();
+          u[i] = u0 + 0.22 * tv;
+          v[i] = sign * tv * 0.92;
+          k[i] = 2;
+        }
+      }
+      return { u, v, k };
+    }
+
+    function widthFn(u) {
+      return Math.pow(Math.sin(PI * Math.pow(clamp01(u), 0.8)), 0.9);
+    }
+
+    class Blueprint {
+      static LAYERS = [
+        [9, 205.0, 104.0, 0.000, 0.34, 1.00],
+        [9, 165.0,  88.0, 0.349, 0.30, 0.95],
+        [8, 120.0,  66.0, 0.200, 0.22, 0.95],
+        [6,  72.0,  46.0, 0.500, 0.14, 1.00]
+      ];
+
+      static P = [
+        [CX, CY + 24.0],
+        [CX - 60.0, CY + 150.0],
+        [CX + 70.0, CY + 300.0],
+        [CX + 6.0, 705.0]
+      ];
+
+      static bezPoint(s) {
+        const u = 1.0 - s;
+        const u2 = u * u, s2 = s * s;
+        const b0 = u2 * u;
+        const b1 = 3.0 * u2 * s;
+        const b2 = 3.0 * u * s2;
+        const b3 = s2 * s;
+        const [p0, p1, p2, p3] = Blueprint.P;
+        return [
+          b0 * p0[0] + b1 * p1[0] + b2 * p2[0] + b3 * p3[0],
+          b0 * p0[1] + b1 * p1[1] + b2 * p2[1] + b3 * p3[1]
+        ];
+      }
+
+      static dbezPoint(s) {
+        const u = 1.0 - s;
+        const d0 = 3.0 * u * u;
+        const d1 = 6.0 * u * s;
+        const d2 = 3.0 * s * s;
+        const [p0, p1, p2, p3] = Blueprint.P;
+        return [
+          d0 * (p1[0] - p0[0]) + d1 * (p2[0] - p1[0]) + d2 * (p3[0] - p2[0]),
+          d0 * (p1[1] - p0[1]) + d1 * (p2[1] - p1[1]) + d2 * (p3[1] - p2[1])
+        ];
+      }
+
+      static sway(s, t) {
+        return 8.0 * Math.pow(1.0 - s, 1.5) * Math.sin(0.7 * t - 0.8 * s);
+      }
+
+      constructor(n, rng) {
+        this.n = n;
+        const ns = Math.floor(n * 0.11);
+        const nl = Math.floor(n * 0.13);
+        const nc = Math.floor(n * 0.07);
+        const npet = n - ns - nl - nc;
+
+        this.ns = ns;
+        this.nl = nl;
+        this.nc = nc;
+        this.npet = npet;
+        this.oLeaf = ns;
+        this.oCore = ns + nl;
+        this.oPet = ns + nl + nc;
+
+        this.order = new Float32Array(n);
+        this.cr = new Float32Array(n);
+        this.bri = new Float32Array(n);
+        this.ph = new Float32Array(n);
+        for (let i = 0; i < n; i++) this.ph[i] = rng.random() * TAU;
+
+        this._stem(rng, ns);
+        this._leaves(rng, nl);
+        this._core(rng, nc);
+        this._petals(rng, npet);
+      }
+
+      _stem(rng, ns) {
+        this.stem_s = new Float32Array(ns);
+        this.stem_x0 = new Float32Array(ns);
+        this.stem_y0 = new Float32Array(ns);
+        const offN = rng.normal(0, 1.7, ns);
+
+        for (let i = 0; i < ns; i++) {
+          const s = rng.random();
+          const [px, py] = Blueprint.bezPoint(s);
+          let [dx, dy] = Blueprint.dbezPoint(s);
+          const len = Math.hypot(dx, dy) || 1.0;
+          dx /= len; dy /= len;
+          const nx = -dy, ny = dx;
+          const mult = rng.random() < 0.12 ? 4.0 : 1.0;
+          const off = offN[i] * mult;
+          this.stem_s[i] = s;
+          this.stem_x0[i] = px + nx * off;
+          this.stem_y0[i] = py + ny * off;
+          this.order[i] = 0.02 + 0.38 * s;
+          this.cr[i] = 0.72 + 0.28 * s;
+          this.bri[i] = 0.55 * (0.6 + 0.4 * rng.random());
+        }
+      }
+
+      _leaves(rng, nl) {
+        this.leaf_x0 = new Float32Array(nl);
+        this.leaf_y0 = new Float32Array(nl);
+        this.leaf_s = new Float32Array(nl);
+        this.leaf_u = new Float32Array(nl);
+
+        const specs = [
+          [0.50, PI + 0.55, 118.0, 44.0, -0.30],
+          [0.66, -0.55, 104.0, 40.0,  0.30]
+        ];
+        const counts = [Math.floor(nl / 2), nl - Math.floor(nl / 2)];
+        let idx = 0;
+
+        for (let li = 0; li < 2; li++) {
+          const [sa, th, L, Wd, bend] = specs[li];
+          const m = counts[li];
+          const { u, v } = shapeUv(rng, m, [0.18, 0.34, 0.50, 0.66]);
+          const [ax, ay] = Blueprint.bezPoint(sa);
+          const dx = Math.cos(th), dy = Math.sin(th);
+          const px = -dy, py = dx;
+
+          for (let j = 0; j < m; j++) {
+            const ui = u[j];
+            const wu = widthFn(ui);
+            const lat = v[j] * Wd * 0.5 * wu + bend * L * ui * ui;
+            const gIdx = this.oLeaf + idx;
+            this.leaf_x0[idx] = ax + dx * L * ui + px * lat;
+            this.leaf_y0[idx] = ay + dy * L * ui + py * lat;
+            this.leaf_s[idx] = sa;
+            this.leaf_u[idx] = ui;
+            this.order[gIdx] = 0.38 + 0.18 * ui;
+            this.cr[gIdx] = 0.62 + 0.36 * ui;
+            this.bri[gIdx] = 0.7 * (0.65 + 0.35 * rng.random());
+            idx++;
+          }
+        }
+      }
+
+      _core(rng, nc) {
+        this.core_dx = new Float32Array(nc);
+        this.core_dy = new Float32Array(nc);
+        for (let i = 0; i < nc; i++) {
+          const a = rng.random() * TAU;
+          const isRay = rng.random() < 0.30;
+          const r = isRay ? (14 + 62 * rng.random()) : (46 * Math.pow(rng.random(), 1.7));
+          const gIdx = this.oCore + i;
+          this.core_dx[i] = Math.cos(a) * r;
+          this.core_dy[i] = Math.sin(a) * r * 0.86;
+          this.order[gIdx] = 0.30 + 0.20 * rng.random();
+          this.cr[gIdx] = clamp01(r / 130.0);
+          this.bri[gIdx] = (isRay ? 0.70 : 0.85) * (0.75 + 0.25 * rng.random());
+        }
+      }
+
+      _petals(rng, npet) {
+        const shares = Blueprint.LAYERS.map(l => l[4]);
+        const sumShare = shares.reduce((a, b) => a + b, 0);
+        const counts = shares.map(s => Math.floor((s / sumShare) * npet));
+        let accCount = counts.reduce((a, b) => a + b, 0);
+        counts[counts.length - 1] += npet - accCount;
+
+        this.p_lay = new Int32Array(npet);
+        this.p_wr = new Float32Array(npet);
+        this.p_L = new Float32Array(npet);
+        this.p_W = new Float32Array(npet);
+        this.p_curl = new Float32Array(npet);
+        this.p_u = new Float32Array(npet);
+        this.p_v = new Float32Array(npet);
+        this.p_wu = new Float32Array(npet);
+
+        let idx = 0;
+        for (let li = 0; li < Blueprint.LAYERS.length; li++) {
+          const [np_, L, Wd, off] = Blueprint.LAYERS[li];
+          const m = counts[li];
+          const angN = rng.normal(0, 0.012, m);
+          const lenN = rng.normal(0, 0.030, m);
+          const { u, v, k: kind } = shapeUv(rng, m, [0.12, 0.30, 0.48], 0.62, 0.14);
+
+          for (let j = 0; j < m; j++) {
+            const kPetal = Math.floor(rng.random() * np_);
+            const aOpen = off + (TAU * kPetal) / np_ + angN[j];
+            let w = ((aOpen + PI * 0.5 + PI) % TAU + TAU) % TAU - PI;
+            if (w < -PI) w += TAU;
+
+            const ui = u[j];
+            const lenVal = L * (1.0 + lenN[j]);
+            const curlVal = (kPetal % 2 === 0 ? 1.0 : -1.0) * 0.85;
+            const gIdx = this.oPet + idx;
+
+            this.p_lay[idx] = li;
+            this.p_wr[idx] = w;
+            this.p_L[idx] = lenVal;
+            this.p_W[idx] = Wd;
+            this.p_curl[idx] = curlVal;
+            this.p_u[idx] = ui;
+            this.p_v[idx] = v[j];
+            this.p_wu[idx] = widthFn(ui);
+
+            const kType = kind[j];
+            const kBri = kType === 0 ? 1.0 : (kType === 1 ? 0.72 : 0.55);
+            this.order[gIdx] = 0.50 + 0.07 * li + 0.12 * rng.random();
+            this.cr[gIdx] = clamp01((30 + lenVal * ui) / 235.0) * 1.02;
+            this.bri[gIdx] = kBri * (0.72 + 0.28 * rng.random());
+            idx++;
+          }
+        }
+      }
+
+      computeTargets(t, openP, tx, ty) {
+        const hx = CX + Blueprint.sway(0.0, t);
+        const hy = CY + 3.0 * Math.sin(1.1 * t);
+        const hyWave = 3.0 * Math.sin(1.1 * t);
+        const ssOpen = ss(openP);
+
+        // Stem
+        for (let i = 0; i < this.ns; i++) {
+          const s = this.stem_s[i];
+          tx[i] = this.stem_x0[i] + Blueprint.sway(s, t);
+          ty[i] = this.stem_y0[i] + hyWave * (1.0 - s);
+        }
+
+        // Leaves
+        for (let i = 0; i < this.nl; i++) {
+          const gIdx = this.oLeaf + i;
+          const lu = this.leaf_u[i];
+          const ls = this.leaf_s[i];
+          const flutter = 3.0 * Math.sin(1.3 * t + this.ph[gIdx]) * lu;
+          tx[gIdx] = this.leaf_x0[i] + Blueprint.sway(ls, t) + flutter;
+          ty[gIdx] = this.leaf_y0[i] + hyWave * (1.0 - ls) + 0.5 * flutter;
+        }
+
+        // Core
+        const pulse = 1.0 + 0.06 * Math.sin(2.4 * t) + 0.12 * ssOpen;
+        for (let i = 0; i < this.nc; i++) {
+          const gIdx = this.oCore + i;
+          tx[gIdx] = hx + this.core_dx[i] * pulse;
+          ty[gIdx] = hy + this.core_dy[i] * pulse;
+        }
+
+        // Petals
+        const eLayer = new Float32Array(Blueprint.LAYERS.length);
+        for (let li = 0; li < Blueprint.LAYERS.length; li++) {
+          eLayer[li] = ss((openP - 0.10 * li) / 0.70);
+        }
+        const sq = 1.0 - 0.20 * ssOpen;
+
+        for (let i = 0; i < this.npet; i++) {
+          const gIdx = this.oPet + i;
+          const li = this.p_lay[i];
+          const e = eLayer[li];
+          const wr = this.p_wr[i];
+          const pL = this.p_L[i];
+          const pW = this.p_W[i];
+          const pCurl = this.p_curl[i];
+          const pu = this.p_u[i];
+          const pv = this.p_v[i];
+          const pwu = this.p_wu[i];
+
+          const wob = 0.035 * Math.sin(t * 0.9 + wr * 2.0 + li) * e;
+          const theta = -PI * 0.5 + wr * (0.09 + 0.91 * e) + wob;
+          const lf = (0.55 + 0.45 * e) * (1.0 + 0.03 * Math.sin(t * 1.3 + this.ph[gIdx]));
+          const wf = 0.42 + 0.58 * e;
+          const r = (30.0 + 8.0 * e) + pL * lf * pu;
+          const dx = Math.cos(theta), dy = Math.sin(theta);
+          let side = pv * pW * 0.5 * wf * pwu;
+          side += pCurl * (pu * pu) * pL * lf * 0.14 * e;
+
+          const px = hx + dx * r - dy * side;
+          const py = hy + dy * r + dx * side;
+          tx[gIdx] = px;
+          ty[gIdx] = hy + (py - hy) * sq;
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Swarm - struct-of-arrays particle physics
+    // ------------------------------------------------------------------------
+    class Swarm {
+      constructor(n, seed = 11) {
+        this.n = n;
+        this.rng = makeRng(seed);
+        const r = this.rng;
+        this.bp = new Blueprint(n, r);
+
+        this.gr = new Float32Array(n);
+        this.ga0 = new Float32Array(n);
+        this.gz = new Float32Array(n);
+        this.cr_gal = new Float32Array(n);
+        this.b_gal = new Float32Array(n);
+        this.ph = new Float32Array(n);
+        this.tw = new Float32Array(n);
+        this.heat = new Float32Array(n);
+
+        const gzN = r.normal(0, 3.0, n);
+        const gaN = r.normal(0, 1, n);
+
+        for (let i = 0; i < n; i++) {
+          const u = r.random();
+          const grVal = 235.0 * Math.pow(u, 1.55) + 2.0;
+          const arm = r.random() < 0.5 ? 0 : 1;
+          this.gr[i] = grVal;
+          this.ga0[i] = arm * PI + grVal * 0.021 + gaN[i] * (0.30 + grVal / 420.0);
+          this.gz[i] = gzN[i];
+          this.cr_gal[i] = Math.pow(clamp01(grVal / 235.0), 0.85);
+          this.b_gal[i] = (0.30 + 0.70 * Math.exp(-grVal / 70.0)) * (0.6 + 0.4 * r.random());
+          this.ph[i] = r.random() * TAU;
+          this.tw[i] = 0.8 + 2.2 * r.random();
+        }
+
+        this.x = new Float32Array(n);
+        this.y = new Float32Array(n);
+        this.vx = new Float32Array(n);
+        this.vy = new Float32Array(n);
+        this._fx = new Float32Array(n);
+        this._fy = new Float32Array(n);
+
+        this.reset();
+      }
+
+      reset() {
+        const r = this.rng;
+        for (let i = 0; i < this.n; i++) {
+          const ang = r.random() * TAU;
+          const rad = 330.0 + 420.0 * r.random();
+          this.x[i] = CX + Math.cos(ang) * rad;
+          this.y[i] = CY + Math.sin(ang) * rad * 0.8;
+          this.vx[i] = 0;
+          this.vy[i] = 0;
+          this.heat[i] = 0;
+        }
+      }
+
+      explode() {
+        const r = this.rng;
+        const angN = r.normal(0, 0.28, this.n);
+        for (let i = 0; i < this.n; i++) {
+          const dx = this.x[i] - CX;
+          const dy = this.y[i] - CY;
+          const d = Math.hypot(dx, dy) + 1e-3;
+          const ang = angN[i];
+          const ca = Math.cos(ang), sa = Math.sin(ang);
+          const ux = dx / d, uy = dy / d;
+          const ex = ux * ca - uy * sa;
+          const ey = ux * sa + uy * ca;
+          const sp = (170.0 + 430.0 * Math.pow(r.random(), 0.8)) * (0.55 + 0.45 * Math.exp(-d / 220.0));
+          this.vx[i] += ex * sp;
+          this.vy[i] += ey * sp * 0.92;
+          this.heat[i] = 1.0;
+        }
+      }
+
+      step(dt, t, formP, openP, exploded, tExplode, wOut) {
+        const n = this.n;
+        const bp = this.bp;
+        this.bp.computeTargets(t, openP, this._fx, this._fy);
+
+        const kg = exploded
+          ? 0.12 + 2.4 * ss((t - tExplode) / DISSOLVE_T)
+          : 2.6;
+        const damp = Math.exp(-DRAG * dt);
+        const heatDamp = Math.exp(-1.6 * dt);
+
+        for (let i = 0; i < n; i++) {
+          const w = ss((formP - 0.75 * bp.order[i]) / 0.25);
+          wOut[i] = w;
+
+          const gr = this.gr[i];
+          const a = this.ga0[i] + t * (0.95 / (1.0 + gr / 55.0));
+          const gxRaw = gr * Math.cos(a);
+          const gyRaw = gr * Math.sin(a) * 0.50 + this.gz[i];
+          const gx = CX + gxRaw * CG - gyRaw * SG;
+          const gy = CY + 30.0 + gxRaw * SG + gyRaw * CG;
+
+          const fx = this._fx[i];
+          const fy = this._fy[i];
+          let tx = gx + (fx - gx) * w;
+          let ty = gy + (fy - gy) * w;
+
+          const k = kg + (K_FORM - kg) * w;
+          const c = 2.0 * Math.sqrt(k) * 0.5;
+          const amp = 22.0 * (1.0 - w) + 1.4;
+
+          const px = this.x[i];
+          const py = this.y[i];
+          const ph = this.ph[i];
+
+          const nx = amp * (Math.sin(py * 0.011 + t * 0.9 + ph) + 0.6 * Math.sin(px * 0.017 - t * 0.6 + ph * 1.7));
+          const ny = amp * (Math.sin(px * 0.010 - t * 0.8 + ph * 1.3) + 0.6 * Math.sin(py * 0.015 + t * 0.7 - ph));
+
+          const shim = 0.7 * w;
+          tx += shim * Math.sin(t * 3.1 + ph);
+          ty += shim * Math.cos(t * 2.7 + ph);
+
+          let vx = this.vx[i] + (k * (tx - px) - c * this.vx[i] + nx) * dt;
+          let vy = this.vy[i] + (k * (ty - py) - c * this.vy[i] + ny) * dt;
+          vx *= damp;
+          vy *= damp;
+
+          this.vx[i] = vx;
+          this.vy[i] = vy;
+          this.x[i] = px + vx * dt;
+          this.y[i] = py + vy * dt;
+          this.heat[i] *= heatDamp;
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // Director - timeline state machine
+    // ------------------------------------------------------------------------
+    class Director {
+      constructor() {
+        this.reset();
+      }
+
+      reset() {
+        this.t = 0.0;
+        this.cycle = 0;
+        this.form_start = T_FORM;
+        this.bloom_start = T_BLOOM;
+        this.explode_t = T_BLOOM + HOLD;
+        this.reform_start = null;
+        this.last_explode = -99.0;
+        this.exploded = false;
+        this._form_done = false;
+        this._bloom_done = false;
+      }
+
+      get form_dur() {
+        return Math.max(2.0, (this.bloom_start - this.form_start) * 0.85);
+      }
+
+      form_p() {
+        if (this.exploded) return 0.0;
+        return ss((this.t - this.form_start) / this.form_dur);
+      }
+
+      open_p() {
+        if (this.exploded) return 0.0;
+        return ss((this.t - this.bloom_start) / OPEN_DUR);
+      }
+
+      update(dt) {
+        this.t += dt;
+        const t = this.t;
+        const ev = [];
+        if (!this.exploded) {
+          if (!this._form_done && t >= this.form_start + this.form_dur) {
+            this._form_done = true;
+            ev.push("form_done");
+          }
+          if (!this._bloom_done && t >= this.bloom_start) {
+            this._bloom_done = true;
+            ev.push("bloom");
+          }
+          if (t >= this.explode_t) {
+            this.exploded = true;
+            this.last_explode = t;
+            this.reform_start = t + DISSOLVE_T;
+            ev.push("explode");
+          }
+        } else if (t >= this.reform_start) {
+          this.cycle += 1;
+          this.exploded = false;
+          this.form_start = t;
+          this.bloom_start = t + REFORM_BLOOM_DELAY;
+          this.explode_t = this.bloom_start + HOLD;
+          this._form_done = false;
+          this._bloom_done = false;
+          ev.push("reform");
+        }
+        return ev;
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // PostFX - half-res trail buffer, bloom pyramid, glow sprites
+    // ------------------------------------------------------------------------
+    function makeGlowSprite(size = 256) {
+      const c = document.createElement("canvas");
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext("2d");
+      const img = ctx.createImageData(size, size);
+      const dArr = img.data;
+      for (let ix = 0; ix < size; ix++) {
+        const ax = -1 + (2 * ix) / Math.max(1, size - 1);
+        for (let iy = 0; iy < size; iy++) {
+          const ay = -1 + (2 * iy) / Math.max(1, size - 1);
+          const d = Math.sqrt(ax * ax + ay * ay);
+          let a = Math.exp(-Math.pow(d * 2.4, 2)) * 0.85 + Math.exp(-Math.pow(d * 4.5, 2)) * 0.6;
+          a = clamp01(a * Math.pow(clamp01(1.0 - d), 0.5));
+          const v = Math.min(255, Math.max(0, (a * 255) | 0));
+          const p = (iy * size + ix) * 4;
+          dArr[p] = v;
+          dArr[p + 1] = v;
+          dArr[p + 2] = v;
+          dArr[p + 3] = 255;
+        }
+      }
+      ctx.putImageData(img, 0, 0);
+      return c;
+    }
+
+    class PostFX {
+      constructor() {
+        this.trail = new Float32Array(LW * LH * 3);
+        this.lowCanvas = document.createElement("canvas");
+        this.lowCanvas.width = LW;
+        this.lowCanvas.height = LH;
+        this.lowCtx = this.lowCanvas.getContext("2d");
+        this.lowImg = this.lowCtx.createImageData(LW, LH);
+
+        this.fxCanvas = document.createElement("canvas");
+        this.fxCanvas.width = W;
+        this.fxCanvas.height = H;
+        this.fxCtx = this.fxCanvas.getContext("2d");
+
+        this.tintCanvas = document.createElement("canvas");
+        this.tintCanvas.width = 256;
+        this.tintCanvas.height = 256;
+        this.tintCtx = this.tintCanvas.getContext("2d");
+
+        this.glowSprite = makeGlowSprite(256);
+      }
+
+      clearTrail() {
+        this.trail.fill(0);
+      }
+
+      fade(decay) {
+        const tr = this.trail;
+        for (let i = 0; i < tr.length; i++) tr[i] *= decay;
+      }
+
+      splatBatch(xs, ys, cols, wts) {
+        const tr = this.trail;
+        const n = xs.length;
+        for (let i = 0; i < n; i++) {
+          const fx = xs[i] * 0.5 - 0.5;
+          const fy = ys[i] * 0.5 - 0.5;
+          const ix = Math.floor(fx);
+          const iy = Math.floor(fy);
+          if (ix < 0 || ix >= LW - 1 || iy < 0 || iy >= LH - 1) continue;
+          const ax = fx - ix;
+          const ay = fy - iy;
+          const ww = wts[i];
+          const cr = cols[i * 3] * ww;
+          const cg = cols[i * 3 + 1] * ww;
+          const cb = cols[i * 3 + 2] * ww;
+
+          const w00 = (1 - ax) * (1 - ay);
+          const w10 = ax * (1 - ay);
+          const w01 = (1 - ax) * ay;
+          const w11 = ax * ay;
+
+          let b0 = (iy * LW + ix) * 3;
+          tr[b0] += cr * w00; tr[b0 + 1] += cg * w00; tr[b0 + 2] += cb * w00;
+
+          let b1 = (iy * LW + (ix + 1)) * 3;
+          tr[b1] += cr * w10; tr[b1 + 1] += cg * w10; tr[b1 + 2] += cb * w10;
+
+          let b2 = ((iy + 1) * LW + ix) * 3;
+          tr[b2] += cr * w01; tr[b2 + 1] += cg * w01; tr[b2 + 2] += cb * w01;
+
+          let b3 = ((iy + 1) * LW + (ix + 1)) * 3;
+          tr[b3] += cr * w11; tr[b3 + 1] += cg * w11; tr[b3 + 2] += cb * w11;
+        }
+      }
+
+      compose(ctx, quality) {
+        const d = this.lowImg.data;
+        const tr = this.trail;
+        for (let i = 0, p = 0; i < LW * LH; i++, p += 4) {
+          const c = i * 3;
+          d[p] = Math.min(255, Math.max(0, (tr[c] * 255) | 0));
+          d[p + 1] = Math.min(255, Math.max(0, (tr[c + 1] * 255) | 0));
+          d[p + 2] = Math.min(255, Math.max(0, (tr[c + 2] * 255) | 0));
+          d[p + 3] = 255;
+        }
+        this.lowCtx.putImageData(this.lowImg, 0, 0);
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(this.lowCanvas, 0, 0, W, H);
+
+        if (quality > 0) {
+          const levels = quality >= 2
+            ? [[2, 0.36], [4, 0.36], [8, 0.42]]
+            : [[2, 0.36], [4, 0.36]];
+          let prev = this.lowCanvas;
+          for (const [div, gain] of levels) {
+            const sw = Math.max(2, Math.floor(LW / div));
+            const sh = Math.max(2, Math.floor(LH / div));
+            const small = document.createElement("canvas");
+            small.width = sw;
+            small.height = sh;
+            const sctx = small.getContext("2d");
+            sctx.drawImage(prev, 0, 0, sw, sh);
+            sctx.globalCompositeOperation = "multiply";
+            const gVal = Math.round(255 * gain);
+            sctx.fillStyle = `rgb(${gVal},${gVal},${gVal})`;
+            sctx.fillRect(0, 0, sw, sh);
+            ctx.drawImage(small, 0, 0, W, H);
+            prev = small;
+          }
+        }
+        ctx.restore();
+      }
+
+      drawGlow(ctx, cx, cy, diameter, color, intensity) {
+        const d = Math.floor(diameter);
+        if (d < 4 || intensity <= 0.01) return;
+        this.tintCanvas.width = d;
+        this.tintCanvas.height = d;
+        const tctx = this.tintCtx;
+        tctx.clearRect(0, 0, d, d);
+        tctx.globalCompositeOperation = "source-over";
+        tctx.drawImage(this.glowSprite, 0, 0, d, d);
+        tctx.globalCompositeOperation = "multiply";
+        const r = Math.min(255, Math.max(0, Math.round(255 * Math.min(1.0, color[0] * intensity))));
+        const g = Math.min(255, Math.max(0, Math.round(255 * Math.min(1.0, color[1] * intensity))));
+        const b = Math.min(255, Math.max(0, Math.round(255 * Math.min(1.0, color[2] * intensity))));
+        tctx.fillStyle = `rgb(${r},${g},${b})`;
+        tctx.fillRect(0, 0, d, d);
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(this.tintCanvas, Math.floor(cx - d * 0.5), Math.floor(cy - d * 0.5));
+        ctx.restore();
+      }
+
+      drawRings(ctx, waves, t) {
+        if (!waves.length) return;
+        const fx = this.fxCtx;
+        fx.globalCompositeOperation = "source-over";
+        fx.clearRect(0, 0, W, H);
+        fx.globalCompositeOperation = "lighter";
+        for (const wv of waves) wv.draw(fx, t);
+
+        ctx.save();
+        ctx.globalCompositeOperation = "lighter";
+        ctx.drawImage(this.fxCanvas, 0, 0);
+        ctx.restore();
+      }
+    }
+
+    function addPixel32(buf32, x, y, cr, cg, cb) {
+      if (x < 0 || x >= W || y < 0 || y >= H) return;
+      const idx = y * W + x;
+      const p = buf32[idx];
+      const r = Math.min(255, (p & 0xff) + cr);
+      const g = Math.min(255, ((p >>> 8) & 0xff) + cg);
+      const b = Math.min(255, ((p >>> 16) & 0xff) + cb);
+      buf32[idx] = (255 << 24) | (b << 16) | (g << 8) | r;
+    }
+
+    // ------------------------------------------------------------------------
+    // Scene
+    // ------------------------------------------------------------------------
+    function drawSpacedText(ctx, text, spacing, y, alpha, fontSize, colorRgb) {
+      if (alpha <= 0.01) return;
+      ctx.save();
+      ctx.font = fontSize;
+      ctx.textBaseline = "top";
+      ctx.fillStyle = `rgba(${colorRgb[0]},${colorRgb[1]},${colorRgb[2]},${clamp01(alpha)})`;
+
+      let totalW = 0;
+      for (let i = 0; i < text.length; i++) {
+        totalW += ctx.measureText(text[i]).width;
+        if (i < text.length - 1) totalW += spacing;
+      }
+      let x = (W - totalW) * 0.5;
+      for (let i = 0; i < text.length; i++) {
+        const ch = text[i];
+        ctx.fillText(ch, x, y);
+        x += ctx.measureText(ch).width + spacing;
+      }
+      ctx.restore();
+    }
+
+    class Scene {
+      constructor(lite = false) {
+        this.lite = lite;
+        this.n = lite ? N_LITE : N_FULL;
+        this.max_quality = lite ? 1 : 2;
+        this.quality = this.max_quality;
+        this.backdrop = new Backdrop();
+        this.stars = new StarField(lite ? 150 : 260);
+        this.dust = new DustField(lite ? 18 : 34);
+        this.swarm = new Swarm(this.n);
+        this.palette = new Palette();
+        this.director = new Director();
+        this.post = new PostFX();
+        this.waves = [];
+        this.flash = 0.0;
+        this.toast = ["", -9.0];
+        this.w = new Float32Array(this.n);
+        this._col = new Float32Array(this.n * 3);
+        this._subX = new Float32Array(this.n * 3);
+        this._subY = new Float32Array(this.n * 3);
+        this._subCol = new Float32Array(this.n * 3 * 3);
+        this._subW = new Float32Array(this.n * 3);
+
+        this._slow = 0.0;
+        this._fast = 0.0;
+        this._ema = 1.0 / FPS;
+        this._lock_up = 0.0;
+      }
+
+      restart() {
+        this.director.reset();
+        this.swarm.reset();
+        this.palette = new Palette();
+        this.waves.length = 0;
+        this.post.clearTrail();
+        this.flash = 0.0;
+        this.toast = ["", -9.0];
+      }
+
+      nextPalette() {
+        this.palette.change(this.director.t);
+        this.toast = [this.palette.name, this.director.t];
+      }
+
+      update(dt) {
+        const d = this.director;
+        const events = d.update(dt);
+        for (const ev of events) {
+          const t = d.t;
+          if (ev === "palette") {
+            this.palette.change(t);
+          } else if (ev === "form_done") {
+            this.waves.push(new ShockWave(
+              t, 110.0, 150.0, this.palette.tint(0.5, t),
+              0.7, 2, 0.8, CX, CY - 30, 10
+            ));
+          } else if (ev === "bloom") {
+            this.waves.push(new ShockWave(
+              t, 230.0, 470.0, this.palette.tint(0.55, t),
+              0.78, 3, 0.9
+            ));
+            this.flash = Math.max(this.flash, 0.18);
+          } else if (ev === "explode") {
+            this.palette.change(t);
+            this.swarm.explode();
+            this.waves.push(new ShockWave(t, 720.0, 560.0, [1.0, 1.0, 1.0], 1.0, 4, 1.0));
+            this.waves.push(new ShockWave(t, 380.0, 520.0, this.palette.tint(0.6, t), 1.0, 3, 0.8));
+            this.flash = 1.0;
+          }
+        }
+
+        const t = d.t;
+        this.swarm.step(dt, t, d.form_p(), d.open_p(), d.exploded, d.explode_t, this.w);
+        this.stars.update(dt);
+        this.dust.update(dt, t);
+        this.waves = this.waves.filter(wv => wv.alive(t));
+        this.flash *= Math.exp(-4.5 * dt);
+      }
+
+      adapt(frameDt) {
+        this._ema = 0.93 * this._ema + 0.07 * frameDt;
+        const budget = 1.0 / FPS;
+        if (this._ema > budget * 1.25) {
+          this._slow += frameDt;
+          this._fast = 0.0;
+        } else if (this._ema < budget * 1.06) {
+          this._fast += frameDt;
+          this._slow = 0.0;
+        } else {
+          this._slow = 0.0;
+          this._fast = 0.0;
+        }
+        this._lock_up = Math.max(0.0, this._lock_up - frameDt);
+        if (this._slow > 1.5 && this.quality > 0) {
+          this.quality -= 1;
+          this._slow = 0.0;
+          this._lock_up = 20.0;
+        } else if (this._fast > 6.0 && this._lock_up <= 0 && this.quality < this.max_quality) {
+          this.quality += 1;
+          this._fast = 0.0;
+        }
+      }
+
+      draw(ctx, dt) {
+        const d = this.director;
+        const sw = this.swarm;
+        const bp = sw.bp;
+        const post = this.post;
+        const t = d.t;
+        const q = this.quality;
+        const dtc = Math.max(1e-4, Math.min(dt, 1 / 30));
+        const appear = d.cycle === 0 ? ss(t / 2.5) : 1.0;
+
+        this.backdrop.draw(ctx);
+        if (q >= 1) this.dust.draw(ctx);
+
+        // Per-particle colour & brightness
+        const n = this.n;
+        const wArr = this.w;
+        const crArr = new Float32Array(n);
+        const briArr = new Float32Array(n);
+
+        for (let i = 0; i < n; i++) {
+          const w = wArr[i];
+          const cr = sw.cr_gal[i] + (bp.cr[i] - sw.cr_gal[i]) * w;
+          let b = sw.b_gal[i] + (bp.bri[i] - sw.b_gal[i]) * w;
+          b = b * (0.78 + 0.22 * Math.sin(t * sw.tw[i] + sw.ph[i])) * appear;
+          crArr[i] = cr;
+          briArr[i] = b;
+        }
+
+        this.palette.fillColors(crArr, t, this._col);
+
+        for (let i = 0; i < n; i++) {
+          const speed = Math.hypot(sw.vx[i], sw.vy[i]);
+          const heat = Math.max(sw.heat[i], clamp01(speed / 650.0)) * 0.85;
+          const idx = i * 3;
+          this._col[idx] = this._col[idx] + (1.0 - this._col[idx]) * heat;
+          this._col[idx + 1] = this._col[idx + 1] + (1.0 - this._col[idx + 1]) * heat;
+          this._col[idx + 2] = this._col[idx + 2] + (1.0 - this._col[idx + 2]) * heat;
+        }
+
+        // Soft layer (half-res trail buffer + streak sub-samples)
+        const blast = Math.exp(-(t - d.last_explode) / 1.0);
+        const decay = Math.pow(0.80 + 0.12 * blast, dtc * 60.0);
+        post.fade(decay);
+
+        const S = q >= 2 ? 3 : (q === 1 ? 2 : 1);
+        const wScale = LO_GAIN * 0.19 / Math.pow(S, 0.6);
+        for (let j = 0; j < S; j++) {
+          const f = j / S;
+          const base = j * n;
+          for (let i = 0; i < n; i++) {
+            const p = base + i;
+            this._subX[p] = sw.x[i] - sw.vx[i] * dtc * f;
+            this._subY[p] = sw.y[i] - sw.vy[i] * dtc * f;
+            this._subW[p] = briArr[i] * wScale;
+            this._subCol[p * 3] = this._col[i * 3];
+            this._subCol[p * 3 + 1] = this._col[i * 3 + 1];
+            this._subCol[p * 3 + 2] = this._col[i * 3 + 2];
+          }
+        }
+        post.splatBatch(
+          this._subX.subarray(0, S * n),
+          this._subY.subarray(0, S * n),
+          this._subCol.subarray(0, S * n * 3),
+          this._subW.subarray(0, S * n)
+        );
+        post.compose(ctx, q);
+
+        // Core glow
+        const fp = d.form_p();
+        const op = d.open_p();
+        let coreI = 0.20 + 0.55 * ss(fp) + 0.25 * ss(op);
+        coreI *= appear;
+        const hx = CX + Blueprint.sway(0.0, t);
+        const hy = CY + 3.0 * Math.sin(1.1 * t) + (30.0 * (1.0 - ss(fp)));
+        const cIn = this.palette.tint(0.05, t);
+        const cMid = this.palette.tint(0.35, t);
+
+        post.drawGlow(ctx, hx, hy, 500, cMid, 0.16 * coreI);
+        post.drawGlow(ctx, hx, hy, 170, cIn, 0.42 * coreI + 0.20 * this.flash);
+        post.drawGlow(ctx, hx, hy, 54, [1, 1, 1], 0.42 * coreI + 0.25 * this.flash);
+
+        // Shockwave rings
+        post.drawRings(ctx, this.waves, t);
+
+        // Crisp layer + stars
+        const img = ctx.getImageData(0, 0, W, H);
+        const buf32 = new Uint32Array(img.data.buffer);
+        for (let i = 0; i < n; i++) {
+          const g = briArr[i] * CR_GAIN * 255.0;
+          const cr = Math.min(255, Math.max(0, (this._col[i * 3] * g) | 0));
+          const cg = Math.min(255, Math.max(0, (this._col[i * 3 + 1] * g) | 0));
+          const cb = Math.min(255, Math.max(0, (this._col[i * 3 + 2] * g) | 0));
+          addPixel32(buf32, sw.x[i] | 0, sw.y[i] | 0, cr, cg, cb);
+        }
+        this.stars.draw(buf32, t, !d.exploded ? 1.0 : 1.0 + 0.5 * blast);
+        ctx.putImageData(img, 0, 0);
+
+        // Flash
+        if (this.flash > 0.02) {
+          const v = Math.min(255, Math.max(0, Math.round(255 * Math.min(1.0, this.flash) * 0.14)));
+          ctx.save();
+          ctx.globalCompositeOperation = "lighter";
+          ctx.fillStyle = `rgb(${v},${v},${v})`;
+          ctx.fillRect(0, 0, W, H);
+          ctx.restore();
+        }
+
+        // Title card
+        if (d.cycle === 0) {
+          const ta = ss((t - 0.3) / 1.2) * (1.0 - ss((t - 3.6) / 1.4));
+          if (ta > 0.01) {
+            const subA = ss((t - 0.7) / 1.2) * (1.0 - ss((t - 3.6) / 1.4));
+            drawSpacedText(ctx, "COSMIC BLOOM", 16, Math.floor(H * 0.60), ta, "58px sans-serif", [235, 240, 255]);
+            drawSpacedText(ctx, "WHERE PARTICLES BECOME MAGIC", 6, Math.floor(H * 0.60) + 78, subA, "15px sans-serif", [150, 165, 200]);
+          }
+        }
+
+        // Vignette
+        this.backdrop.finish(ctx);
+
+        // Palette toast
+        const [name, tOn] = this.toast;
+        if (name && t - tOn < 2.4) {
+          const a = (1.0 - ss((t - tOn - 1.6) / 0.8)) * (200 / 255);
+          drawSpacedText(ctx, name, 4, H - 44, a, "16px sans-serif", [210, 220, 245]);
+        }
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // App loop & controls
+    // ------------------------------------------------------------------------
+    const canvas = document.getElementById("screen");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const scene = new Scene(LITE);
+    let paused = false;
+    let lastTime = performance.now();
+
+    window.addEventListener("keydown", (e) => {
+      if (e.code === "Space") {
+        e.preventDefault();
+        paused = !paused;
+      } else if (e.key === "r" || e.key === "R") {
+        scene.restart();
+      } else if (e.key === "c" || e.key === "C") {
+        scene.nextPalette();
+      } else if (e.key === "f" || e.key === "F" || e.key === "F11") {
+        e.preventDefault();
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      } else if (e.key === "h" || e.key === "H") {
+        document.body.classList.toggle("hide-hud");
+      }
+    });
+
+    function frame(now) {
+      const frameDt = Math.min((now - lastTime) / 1000.0, 0.1);
+      lastTime = now;
+
+      const dt = Math.min(frameDt, 1 / 20) * SPEED;
+      if (!paused) scene.update(dt);
+      scene.adapt(frameDt);
+      scene.draw(ctx, paused ? 0.0 : dt);
+
+      requestAnimationFrame(frame);
+    }
+
+    requestAnimationFrame(frame);
+  </script>
+</body>
+</html>
